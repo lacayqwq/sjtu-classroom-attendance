@@ -195,6 +195,24 @@ attendance-state.json
 
 `.gitignore` 已排除真实配置、凭据、日志、去重状态、虚拟环境和课程数据，不应提交到 Git。
 
+## 飞书提醒
+
+服务支持三类私聊通知：检测到二维码、签到并回读成功、提交或回读失败。
+
+准备：
+
+1. 在 `~/.lark-cli/config.json` 的 `apps[0]` 中配置飞书应用 `appId` 和 `appSecret`。
+2. 在 `~/.config/sjtu-campus/credentials/feishu-target` 写入接收人的 `open_id`。
+3. 在服务环境中设置 `ATTENDANCE_FEISHU=1`。
+
+每种通知按 `signHistoryId` 去重，状态保存在 `attendance-notify-state.json`。发送失败不会改变签到结果，也不会公开飞书令牌。
+
+可用独立测试消息验证通道：
+
+```bash
+.venv/bin/python feishu_notify.py test --history test
+```
+
 ## 测试
 
 ```bash

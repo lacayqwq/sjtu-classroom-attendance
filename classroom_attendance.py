@@ -246,12 +246,21 @@ class AttendanceClient:
         temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2))
         temporary.replace(path)
 
+    def notify_feishu(self, kind, course, history, reason=""):
+        if os.environ.get("ATTENDANCE_FEISHU") != "1":
+            return
+        script = Path(__file__).with_name("feishu_notify.py")
+        subprocess.run([sys.executable, str(script), kind, "--course", course, "--history", history, "--reason", reason], capture_output=True, text=True, timeout=40)
+
     def submit(self, url):
         token, history, course = validate_qr(url)
         if self.already_recorded(history):
             return {"verified": True, "alreadyRecorded": True, "courseCode": course, "signHistoryId": history, "reason": "该次点名此前已回读确认，无需重复提交"}
+        self.notify_feishu("detected", course, history)
         if not self.authenticate(url):
-            return {"verified": False, "error": "jAccount 登录失败，未提交签到", "detail": getattr(self, "last_error", "")}
+            result = {"verified": False, "error": "jAccount 登录失败，未提交签到", "detail": getattr(self, "last_error", "")}
+            self.notify_feishu("failure", course, history, result["detail"])
+            return result
         identity = self.identity()
         before = self.records(course)
         path = f"/lms-lti-rollcall-sjtu/sign/scan/{quote(token, safe='')}/{quote(history, safe='')}"
@@ -277,9 +286,11 @@ class AttendanceClient:
                 if verified:
                     self.save_verified(history)
                     break
-        return {"verified": verified, "submissionAccepted": accepted, "courseCode": course,
-                "signHistoryId": history, "identityId": identity.get("id"), "beforeTotal": before.get("total"),
-                "submission": submission, "reason": reason}
+        result = {"verified": verified, "submissionAccepted": accepted, "courseCode": course,
+                  "signHistoryId": history, "identityId": identity.get("id"), "beforeTotal": before.get("total"),
+                  "submission": submission, "reason": reason}
+        self.notify_feishu("success" if verified else "failure", course, history, reason)
+        return result
 
 
 def main():
