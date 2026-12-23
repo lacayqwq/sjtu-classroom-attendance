@@ -1,0 +1,6 @@
+ddddocr>=1.6.1,<2
+requests>=2.31,<3
+beautifulsoup4>=4.12,<5
+imageio-ffmpeg>=0.8.2,<1
+opencv-python-headless>=4.10,<6
+numpy>=1.26,<3

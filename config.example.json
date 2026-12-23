@@ -1,0 +1,8 @@
+{
+  "pollSeconds": 30,
+  "restartSeconds": 5,
+  "courses": [
+    {"name": "课程A(研)", "enabled": false, "view": 5},
+    {"name": "课程B(研)", "enabled": false, "view": 5}
+  ]
+}

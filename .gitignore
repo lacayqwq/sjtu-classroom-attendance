@@ -1,0 +1,23 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Runtime data and personal settings
+config.json
+attendance-state.json
+attendance.log
+credentials/
+data/
+*.cookies
+*.pem
+
+# Local builds and temporary files
+dist/
+build/
+*.tmp
+*.bak
+.DS_Store
