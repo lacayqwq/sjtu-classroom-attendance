@@ -12,7 +12,7 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parent
 STATE = Path(os.environ.get("ATTENDANCE_NOTIFY_STATE", ROOT / "attendance-notify-state.json"))
-TITLES = {"detected": "检测到签到二维码", "success": "签到成功", "failure": "签到未完成"}
+TITLES = {"monitor_started": "开始监控课程直播", "detected": "检测到签到二维码", "success": "签到成功", "failure": "签到未完成"}
 
 
 def emit(ok, **data):
@@ -83,7 +83,7 @@ def test_message():
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
-    parser.add_argument("kind", choices=["detected", "success", "failure", "test"])
+    parser.add_argument("kind", choices=["monitor_started", "detected", "success", "failure", "test"])
     parser.add_argument("--course", default="课堂")
     parser.add_argument("--history", required=True)
     parser.add_argument("--reason", default="")
