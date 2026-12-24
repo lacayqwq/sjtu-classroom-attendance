@@ -46,6 +46,7 @@ def load_config():
     data = json.loads(CONFIG.read_text(encoding="utf-8"))
     data.setdefault("pollSeconds", 30)
     data.setdefault("restartSeconds", 5)
+    data.setdefault("earlySeconds", 600)
     data.setdefault("courses", [])
     return data
 
@@ -60,12 +61,12 @@ def live_lessons():
     return payload.get("lessons", [])
 
 
-def active(lesson, now, enabled):
+def active(lesson, now, enabled, early_seconds=600):
     if lesson.get("name") not in enabled or not lesson.get("liveEnabled"):
         return False
     start = datetime.fromisoformat(lesson["start"]).replace(tzinfo=ZoneInfo("Asia/Shanghai"))
     end = datetime.fromisoformat(lesson["end"]).replace(tzinfo=ZoneInfo("Asia/Shanghai"))
-    return start <= now < end
+    return start.timestamp() - early_seconds <= now.timestamp() < end.timestamp()
 
 
 def run_monitor(lesson, view, restart_seconds):
@@ -134,7 +135,7 @@ def main():
             now = datetime.now(ZoneInfo("Asia/Shanghai"))
             for lesson in live_lessons():
                 key = str(lesson["videoId"])
-                if key in threads or not active(lesson, now, enabled):
+                if key in threads or not active(lesson, now, enabled, int(config.get("earlySeconds", 600))):
                     continue
                 thread = threading.Thread(target=run_monitor, args=(lesson, enabled[lesson["name"]], int(config["restartSeconds"])), daemon=True)
                 threads[key] = thread

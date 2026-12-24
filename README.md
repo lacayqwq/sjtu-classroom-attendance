@@ -91,6 +91,7 @@ cp config.example.json config.json
 {
   "pollSeconds": 30,
   "restartSeconds": 5,
+  "earlySeconds": 600,
   "courses": [
     {"name": "课程A(研)", "enabled": true, "view": 5},
     {"name": "课程B(研)", "enabled": false, "view": 5}
@@ -103,6 +104,7 @@ cp config.example.json config.json
 - `view` 为机位编号，默认课件机位 5。
 - `pollSeconds` 是直播清单检查间隔。
 - `restartSeconds` 是单次识别进程结束后的重启间隔。
+- `earlySeconds` 是课程开始前提前进入监控的秒数，默认 600 秒（10 分钟）；直播流未开放时仅等待，不提交签到。
 - 不需要手工填写节次 ID，服务会从直播清单自动获取。
 
 启动守护进程：

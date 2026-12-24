@@ -60,7 +60,13 @@ def matches(binary, frame):
         image = cv2.imdecode(np.frombuffer(frame, dtype=np.uint8), cv2.IMREAD_COLOR)
         if image is None:
             raise RuntimeError("无法解码当前画面")
-        payload = cv2.QRCodeDetector().detectAndDecode(image)[1]
+        detected = cv2.QRCodeDetector().detectAndDecode(image)
+        if len(detected) == 4:
+            payload = detected[1] if detected[0] and isinstance(detected[1], str) else ""
+        elif len(detected) == 3:
+            payload = detected[0]
+        else:
+            payload = ""
     else:
         result = subprocess.run([str(binary)], input=frame, capture_output=True, timeout=15)
         if result.returncode:
