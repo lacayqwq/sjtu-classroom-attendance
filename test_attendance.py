@@ -1,11 +1,27 @@
+import importlib.util
+from pathlib import Path
 import unittest
 from classroom_attendance import validate_qr, verification
 
 BASE = "https://mlearning.sjtu.edu.cn/lms/mobile2/forscan/?courseCode=95142&rollCallToken=token123&signHistoryId=history123&fromType=scanRollCall"
+BASE_NO_SLASH = "https://mlearning.sjtu.edu.cn/lms/mobile2/forscan?courseCode=95142&rollCallToken=token123&signHistoryId=history123"
+
+_spec = importlib.util.spec_from_file_location("qr_monitor", Path(__file__).with_name("课堂签到提醒.py"))
+qr_monitor = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(qr_monitor)
 
 class AttendanceTests(unittest.TestCase):
     def test_valid_qr(self):
         self.assertEqual(validate_qr(BASE), ("token123", "history123", "95142"))
+        self.assertEqual(validate_qr(BASE_NO_SLASH), ("token123", "history123", "95142"))
+
+    def test_monitor_matches_forscan_with_and_without_trailing_slash(self):
+        self.assertEqual(qr_monitor._match_forscan(BASE), BASE)
+        self.assertEqual(qr_monitor._match_forscan(BASE_NO_SLASH), BASE_NO_SLASH)
+        self.assertEqual(qr_monitor._extract_history_id(BASE), "history123")
+        self.assertEqual(qr_monitor._match_forscan("https://example.com/lms/mobile2/forscan/?courseCode=1&rollCallToken=a&signHistoryId=b"), "")
+        self.assertEqual(qr_monitor._match_forscan("https://mlearning.sjtu.edu.cn/lms/mobile2/forscan/?rollCallToken=a"), "")
+        self.assertEqual(qr_monitor._match_forscan(None), "")
 
     def test_rejects_wrong_host_and_missing_fields(self):
         for url in ["https://example.com/lms/mobile2/forscan/?courseCode=1&rollCallToken=a&signHistoryId=b", "https://mlearning.sjtu.edu.cn/lms/mobile2/forscan/?courseCode=95142"]:

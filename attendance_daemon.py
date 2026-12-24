@@ -26,18 +26,63 @@ from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parent
 CONFIG = Path(os.environ.get("ATTENDANCE_CONFIG", ROOT / "config.json"))
+STATUS_FILE = Path(os.environ.get("ATTENDANCE_STATUS_FILE", ROOT / "status.json"))
 CLASSROOM = ROOT / "scripts/classroom.py"
 MONITOR = ROOT / "课堂签到提醒.py"
 LOG = ROOT / "attendance.log"
+MAX_LOG_BYTES = 5 * 1024 * 1024
 STOP = threading.Event()
 CHILDREN = {}
+ACTIVE_META = {}
 CHILD_LOCK = threading.Lock()
 LOG_LOCK = threading.Lock()
+STATUS_LOCK = threading.Lock()
+STATUS = {
+    "running": True,
+    "pid": os.getpid(),
+    "startedAt": None,
+    "updatedAt": None,
+    "pollOk": None,
+    "lastPollAt": None,
+    "lastError": "",
+    "enabledCourses": [],
+    "activeMonitors": [],
+    "lastEvent": None,
+}
+
+
+def now_iso():
+    return datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
+
+
+def write_status(**updates):
+    with STATUS_LOCK:
+        STATUS.update(updates)
+        STATUS["pid"] = os.getpid()
+        STATUS["updatedAt"] = now_iso()
+        with CHILD_LOCK:
+            STATUS["activeMonitors"] = list(ACTIVE_META.values())
+        STATUS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = STATUS_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(STATUS, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(STATUS_FILE)
+
+
+def trim_log_if_needed():
+    try:
+        if LOG.exists() and LOG.stat().st_size > MAX_LOG_BYTES:
+            lines = LOG.read_text(encoding="utf-8", errors="ignore").splitlines()[-2000:]
+            tmp = LOG.with_suffix(".log.tmp")
+            tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            tmp.replace(LOG)
+    except OSError:
+        pass
 
 
 def log(event, **data):
-    row = {"time": datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds"), "event": event, **data}
+    row = {"time": now_iso(), "event": event, **data}
     with LOG_LOCK:
+        trim_log_if_needed()
         with LOG.open("a", encoding="utf-8") as f:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
@@ -55,7 +100,14 @@ def live_lessons():
     env = os.environ.copy()
     env["SJTU_DATA_DIR"] = str(ROOT / "data")
     result = subprocess.run([sys.executable, "-B", str(CLASSROOM), "live"], capture_output=True, text=True, timeout=75, env=env)
-    payload = json.loads(result.stdout)
+    stdout = (result.stdout or "").strip()
+    if not stdout:
+        err = (result.stderr or "").strip()[:180] or f"exit={result.returncode}"
+        raise RuntimeError(f"直播清单查询无输出：{err}")
+    try:
+        payload = json.loads(stdout)
+    except ValueError as exc:
+        raise RuntimeError(f"直播清单返回非 JSON：{stdout[:120]}") from exc
     if result.returncode or not payload.get("ok"):
         raise RuntimeError(payload.get("error") or "直播清单查询失败")
     return payload.get("lessons", [])
@@ -72,6 +124,9 @@ def active(lesson, now, enabled, early_seconds=600):
 def run_monitor(lesson, view, restart_seconds):
     key = str(lesson["videoId"])
     end = datetime.fromisoformat(lesson["end"]).replace(tzinfo=ZoneInfo("Asia/Shanghai"))
+    with CHILD_LOCK:
+        ACTIVE_META[key] = {"course": lesson["name"], "videoId": key, "view": view, "startedAt": now_iso(), "endAt": end.isoformat(timespec="seconds")}
+    write_status(lastEvent={"type": "monitor_started", "time": now_iso(), "course": lesson["name"], "videoId": key})
     log("monitor_started", course=lesson["name"], videoId=key)
     if os.environ.get("ATTENDANCE_FEISHU") == "1":
         try:
@@ -81,14 +136,17 @@ def run_monitor(lesson, view, restart_seconds):
             log("notification_error", course=lesson["name"], videoId=key, error=str(error)[:180])
     try:
         while not STOP.is_set() and datetime.now(end.tzinfo) < end:
-            remaining = max(5, min(900, int(end.timestamp() - time.time()) + 5))
+            remaining = max(5, min(5400, int(end.timestamp() - time.time()) + 5))
             cmd = [sys.executable, str(MONITOR), "--video", key, "--seconds", str(remaining), "--view", str(view), "--quiet", "--auto-sign"]
             ffmpeg = os.environ.get("ATTENDANCE_FFMPEG")
             if ffmpeg:
                 cmd += ["--ffmpeg", ffmpeg]
+            child_env = os.environ.copy()
+            child_env["ATTENDANCE_COURSE_NAME"] = str(lesson["name"])
             with CHILD_LOCK:
-                CHILDREN[key] = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=os.environ.copy())
+                CHILDREN[key] = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=child_env)
             proc = CHILDREN[key]
+            last_msg = None
             try:
                 for line in proc.stdout:
                     line = line.strip()
@@ -97,20 +155,29 @@ def run_monitor(lesson, view, restart_seconds):
                     try:
                         data = json.loads(line)
                     except ValueError:
+                        if line == "等待平台开播。" and last_msg == line:
+                            continue
+                        last_msg = line
                         log("monitor_message", course=lesson["name"], videoId=key, message=line[:180])
                         continue
+                    last_msg = None
                     if "verified" in data:
                         log("sign_result", course=lesson["name"], videoId=key, verified=data["verified"],
                             alreadyRecorded=data.get("alreadyRecorded", False), reason=data.get("reason", ""))
+                        write_status(lastEvent={"type": "sign_result", "time": now_iso(), "course": lesson["name"], "videoId": key,
+                                                "verified": bool(data["verified"]), "alreadyRecorded": bool(data.get("alreadyRecorded", False))})
             finally:
                 proc.wait()
             if not STOP.is_set() and datetime.now(end.tzinfo) < end:
                 time.sleep(restart_seconds)
     except Exception as error:
         log("monitor_error", course=lesson["name"], videoId=key, error=str(error)[:240])
+        write_status(lastError=str(error)[:200])
     finally:
         with CHILD_LOCK:
             CHILDREN.pop(key, None)
+            ACTIVE_META.pop(key, None)
+        write_status(lastEvent={"type": "monitor_finished", "time": now_iso(), "course": lesson["name"], "videoId": key})
         log("monitor_finished", course=lesson["name"], videoId=key)
 
 
@@ -133,6 +200,8 @@ def main():
     signal.signal(signal.SIGTERM, stop_all)
     signal.signal(signal.SIGINT, stop_all)
     threads = {}
+    config = {"pollSeconds": 30, "restartSeconds": 5, "earlySeconds": 600, "courses": []}
+    write_status(running=True, startedAt=now_iso(), lastError="")
     log("daemon_started", config=str(CONFIG))
     while not STOP.is_set():
         try:
@@ -149,11 +218,16 @@ def main():
             for key, thread in list(threads.items()):
                 if not thread.is_alive():
                     threads.pop(key, None)
+            write_status(running=True, pollOk=True, lastPollAt=now_iso(), lastError="", enabledCourses=sorted(enabled.keys()))
         except Exception as error:
+            if STOP.is_set():
+                break
             log("daemon_error", error=str(error)[:240])
+            write_status(running=True, pollOk=False, lastPollAt=now_iso(), lastError=str(error)[:200])
         STOP.wait(int(config.get("pollSeconds", 30)))
     for thread in list(threads.values()):
         thread.join(timeout=8)
+    write_status(running=False)
     log("daemon_stopped")
 
 

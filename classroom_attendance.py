@@ -249,8 +249,9 @@ class AttendanceClient:
     def notify_feishu(self, kind, course, history, reason=""):
         if os.environ.get("ATTENDANCE_FEISHU") != "1":
             return
+        display_course = os.environ.get("ATTENDANCE_COURSE_NAME") or course
         script = Path(__file__).with_name("feishu_notify.py")
-        subprocess.run([sys.executable, str(script), kind, "--course", course, "--history", history, "--reason", reason], capture_output=True, text=True, timeout=40)
+        subprocess.run([sys.executable, str(script), kind, "--course", display_course, "--history", history, "--reason", reason], capture_output=True, text=True, timeout=40)
 
     def submit(self, url):
         token, history, course = validate_qr(url)
@@ -273,7 +274,16 @@ class AttendanceClient:
         except ValueError:
             submission = {"resultCode": str(response.status_code), "raw": response.text[:200]}
         accepted = response.status_code == 200 and str(submission.get("resultCode", "")) == "200"
-        verified, reason = False, "提交接口未接受本次签到"
+        sub_msg = str(submission.get("resultMessage") or submission.get("message") or "")
+        already_signed = any(k in sub_msg for k in ("已签到", "重复签到", "已经签到", "already"))
+        verified, reason = False, f"提交接口未接受本次签到{('：' + sub_msg) if sub_msg else ''}"
+        if already_signed:
+            self.save_verified(history)
+            result = {"verified": True, "alreadyRecorded": True, "submissionAccepted": accepted, "courseCode": course,
+                      "signHistoryId": history, "identityId": identity.get("id"), "beforeTotal": before.get("total"),
+                      "submission": submission, "reason": f"服务端确认已签到（{sub_msg}）"}
+            self.notify_feishu("success", course, history, result["reason"])
+            return result
         if accepted:
             reason = "提交已接受，等待考勤回读"
             for _ in range(5):

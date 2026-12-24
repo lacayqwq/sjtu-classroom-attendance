@@ -4,11 +4,9 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 from zoneinfo import ZoneInfo
-
-import requests
-import subprocess
 
 ROOT = Path(__file__).resolve().parent
 STATE = Path(os.environ.get("ATTENDANCE_NOTIFY_STATE", ROOT / "attendance-notify-state.json"))
@@ -47,7 +45,11 @@ def save_notified(kind, history):
 def send_text(text):
     target = (Path.home() / ".config" / "sjtu-campus" / "credentials" / "feishu-target").read_text().strip()
     cli = os.environ.get("LARK_CLI", str(Path.home() / ".local" / "bin" / "lark-cli"))
-    result = subprocess.run([cli, "im", "+messages-send", "--as", "bot", "--user-id", target, "--text", text, "--format", "json"], capture_output=True, text=True, timeout=30)
+    env = os.environ.copy()
+    local_bin = str(Path.home() / ".local" / "bin")
+    if local_bin not in env.get("PATH", ""):
+        env["PATH"] = f"{local_bin}:{env.get('PATH', '')}"
+    result = subprocess.run([cli, "im", "+messages-send", "--as", "bot", "--user-id", target, "--text", text, "--format", "json"], capture_output=True, text=True, timeout=30, env=env)
     try:
         data = json.loads(result.stdout)
     except ValueError:
@@ -93,6 +95,6 @@ if __name__ == "__main__":
             test_message()
         else:
             notify(args.kind, args.course, args.history, args.reason)
-    except (OSError, RuntimeError, ValueError, requests.RequestException) as error:
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         emit(False, error=str(error))
         sys.exit(1)

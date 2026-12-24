@@ -8,9 +8,11 @@ htmlcov/
 
 # Runtime data and personal settings
 config.json
+status.json
 attendance-state.json
 attendance-notify-state.json
 attendance.log
+._*
 credentials/
 data/
 *.cookies

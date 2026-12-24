@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -47,39 +48,72 @@ struct Detector {
 
 def detector(tmp):
     if sys.platform != "darwin":
-        return "opencv"
+        import cv2
+        return cv2.QRCodeDetector()
     source, binary = tmp / "Detector.swift", tmp / "detector"
     source.write_text(SWIFT)
     subprocess.run(["/usr/bin/swiftc", "-parse-as-library", str(source), "-o", str(binary)], check=True)
     return binary
 
-def matches(binary, frame):
-    if binary == "opencv":
-        import cv2
-        import numpy as np
-        image = cv2.imdecode(np.frombuffer(frame, dtype=np.uint8), cv2.IMREAD_COLOR)
-        if image is None:
-            raise RuntimeError("无法解码当前画面")
-        detected = cv2.QRCodeDetector().detectAndDecode(image)
-        if len(detected) == 4:
-            payload = detected[1] if detected[0] and isinstance(detected[1], str) else ""
-        elif len(detected) == 3:
-            payload = detected[0]
-        else:
-            payload = ""
-    else:
-        result = subprocess.run([str(binary)], input=frame, capture_output=True, timeout=15)
-        if result.returncode:
-            raise RuntimeError("本机 Vision 未能分析画面。")
-        payload = result.stdout.decode("utf-8", "strip").strip()
+def _match_forscan(payload):
+    if not isinstance(payload, str):
+        return ""
+    payload = payload.strip()
     if not payload or payload == "none":
         return ""
     from urllib.parse import parse_qs, urlparse
     parsed = urlparse(payload)
     query = parse_qs(parsed.query)
-    if parsed.scheme == "https" and parsed.hostname == "mlearning.sjtu.edu.cn" and parsed.path.endswith("/forscan") and query.get("rollCallToken"):
+    token = (query.get("rollCallToken") or [""])[0]
+    history = (query.get("signHistoryId") or [""])[0]
+    course = (query.get("courseCode") or [""])[0]
+    if (
+        parsed.scheme == "https"
+        and parsed.hostname == "mlearning.sjtu.edu.cn"
+        and parsed.path.rstrip("/").endswith("/forscan")
+        and token
+        and history
+        and course.isdigit()
+    ):
         return payload
     return ""
+
+def matches(binary, frame):
+    if not frame:
+        return ""
+    if not isinstance(binary, Path):
+        import cv2
+        import numpy as np
+        image = cv2.imdecode(np.frombuffer(frame, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if image is None:
+            return ""
+        candidates = []
+        try:
+            ok, decoded_info, _, _ = binary.detectAndDecodeMulti(image)
+            if ok and decoded_info is not None:
+                candidates.extend(x for x in decoded_info if isinstance(x, str) and x)
+        except Exception:
+            pass
+        if not candidates:
+            try:
+                detected = binary.detectAndDecode(image)
+                if isinstance(detected, tuple) and detected:
+                    first = detected[0]
+                    if isinstance(first, str) and first:
+                        candidates.append(first)
+                    elif len(detected) >= 2 and isinstance(detected[1], str) and detected[1]:
+                        candidates.append(detected[1])
+            except Exception:
+                pass
+        for item in candidates:
+            matched = _match_forscan(item)
+            if matched:
+                return matched
+        return ""
+    result = subprocess.run([str(binary)], input=frame, capture_output=True, timeout=15)
+    if result.returncode:
+        raise RuntimeError("本机 Vision 未能分析画面。")
+    return _match_forscan(result.stdout.decode("utf-8", "ignore"))
 
 def detection_time():
     return datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
@@ -90,6 +124,19 @@ def notify(title, message):
     safe_title = title.replace('"', "'")
     safe_message = message.replace('"', "'")
     subprocess.run(["/usr/bin/osascript", "-e", f'display notification "{safe_message}" with title "{safe_title}"'], check=True)
+
+def _extract_history_id(payload):
+    from urllib.parse import parse_qs, urlparse
+    return (parse_qs(urlparse(payload).query).get("signHistoryId") or [""])[0]
+
+def _load_verified_histories():
+    path = Path(os.environ.get("ATTENDANCE_STATE_FILE", str(Path(__file__).with_name("attendance-state.json"))))
+    if not path.exists():
+        return set()
+    try:
+        return set(json.loads(path.read_text(encoding="utf-8")).get("verifiedHistoryIds", []))
+    except (OSError, ValueError):
+        return set()
 
 def auto_sign(payload):
     script = Path(__file__).with_name("classroom_attendance.py")
@@ -175,6 +222,9 @@ def monitor(args, tmp, binary):
     end = time.monotonic() + args.seconds
     frames = 0
     retries = 0
+    verified_histories = _load_verified_histories() if args.auto_sign else set()
+    failed_attempts = {}
+    last_attempt_at = {}
     while time.monotonic() < end:
         data = detail(args.video)
         lesson = data["lesson"]
@@ -207,24 +257,51 @@ def monitor(args, tmp, binary):
         try:
             while time.monotonic() < end:
                 if frame.exists():
-                    with frame.open("rb") as f:
-                        current = os.fstat(f.fileno()).st_mtime_ns
-                        if current != stamp:
-                            stamp = current
-                            frames += 1
-                            last_frame = time.monotonic()
-                            payload = matches(binary, f.read())
-                            if payload:
-                                if args.auto_sign:
-                                    result = auto_sign(payload)
-                                    print(json.dumps(result, ensure_ascii=False), flush=True)
-                                    if not args.quiet:
-                                        notify("课堂签到成功" if result["verified"] else "课堂签到待确认", result["reason"])
-                                else:
-                                    print(f"{detection_time()} 识别到课堂签到码，请用微信扫码。", flush=True)
-                                    if not args.quiet:
-                                        notify("课堂签到提醒", "请用微信扫描课堂签到码。")
+                    try:
+                        with frame.open("rb") as f:
+                            current = os.fstat(f.fileno()).st_mtime_ns
+                            raw = f.read() if current != stamp else None
+                    except OSError:
+                        raw = None
+                    if raw is not None:
+                        stamp = current
+                        frames += 1
+                        last_frame = time.monotonic()
+                        try:
+                            payload = matches(binary, raw)
+                        except Exception as err:
+                            print(f"单帧识别异常已跳过：{err}", flush=True)
+                            payload = ""
+                        if payload:
+                            if not args.auto_sign:
+                                print(f"{detection_time()} 识别到课堂签到码，请用微信扫码。", flush=True)
+                                if not args.quiet:
+                                    notify("课堂签到提醒", "请用微信扫描课堂签到码。")
                                 return
+                            history = _extract_history_id(payload)
+                            if history and history in verified_histories:
+                                time.sleep(0.4)
+                                continue
+                            # 同一轮点名若因动态码刷新/验证码波动失败，原地冷却 3 秒抓最新帧重试（最多 5 次），不中断直播流
+                            if history:
+                                if failed_attempts.get(history, 0) >= 5:
+                                    time.sleep(0.4)
+                                    continue
+                                if time.monotonic() - last_attempt_at.get(history, 0) < 3.0:
+                                    time.sleep(0.4)
+                                    continue
+                                last_attempt_at[history] = time.monotonic()
+                            result = auto_sign(payload)
+                            print(json.dumps(result, ensure_ascii=False), flush=True)
+                            if not args.quiet:
+                                notify("课堂签到成功" if result["verified"] else "课堂签到待确认", result["reason"])
+                            if result.get("verified"):
+                                if history:
+                                    verified_histories.add(history)
+                                    failed_attempts.pop(history, None)
+                                # 继续留在当前直播流中监听同节课可能的后续点名
+                            elif history:
+                                failed_attempts[history] = failed_attempts.get(history, 0) + 1
                 if proc.poll() is not None or time.monotonic()-last_frame > 30:
                     break
                 time.sleep(0.4)
@@ -277,6 +354,8 @@ def main():
             monitor(args,tmp,binary)
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
     try:
         main()
     except (OSError, subprocess.SubprocessError, RuntimeError) as err:

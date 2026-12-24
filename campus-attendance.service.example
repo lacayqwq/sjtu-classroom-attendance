@@ -8,6 +8,7 @@ Type=simple
 WorkingDirectory=/home/USER/campus-attendance
 Environment=ATTENDANCE_CONFIG=/home/USER/campus-attendance/config.json
 Environment=ATTENDANCE_STATE_FILE=/home/USER/campus-attendance/attendance-state.json
+Environment=ATTENDANCE_STATUS_FILE=/home/USER/campus-attendance/status.json
 Environment=SJTU_DATA_DIR=/home/USER/campus-attendance/data
 # Uncomment to enable Feishu notifications after configuring the app and recipient.
 # Environment=ATTENDANCE_FEISHU=1
