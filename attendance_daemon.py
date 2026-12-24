@@ -73,6 +73,12 @@ def run_monitor(lesson, view, restart_seconds):
     key = str(lesson["videoId"])
     end = datetime.fromisoformat(lesson["end"]).replace(tzinfo=ZoneInfo("Asia/Shanghai"))
     log("monitor_started", course=lesson["name"], videoId=key)
+    if os.environ.get("ATTENDANCE_FEISHU") == "1":
+        try:
+            subprocess.run([sys.executable, str(ROOT / "feishu_notify.py"), "monitor_started", "--course", lesson["name"], "--history", key,
+                            "--reason", "自动签到监控已启动，检测到二维码后会继续提醒"], capture_output=True, text=True, timeout=40)
+        except (OSError, subprocess.SubprocessError) as error:
+            log("notification_error", course=lesson["name"], videoId=key, error=str(error)[:180])
     try:
         while not STOP.is_set() and datetime.now(end.tzinfo) < end:
             remaining = max(5, min(900, int(end.timestamp() - time.time()) + 5))
