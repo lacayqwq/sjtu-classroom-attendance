@@ -18,6 +18,8 @@ STATUS_RANK = {
     "rejected": 10,
     "no_new": 10,
     "query_failed": 10,
+    "timeout": 10,
+    "queue_full": 10,
     "confirmed_new": 20,
     "already_recorded": 20,
 }

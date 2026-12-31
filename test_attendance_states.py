@@ -94,6 +94,19 @@ class TemporaryStateTest(unittest.TestCase):
         self.assertEqual(len(current["operations"]), 1)
         self.assertEqual(current["operations"][0]["status"], "no_new")
 
+    def test_submit_without_verify_returns_accepted_and_context(self):
+        before = {"total": 1, "items": [{"rollcallNum": 1, "state": "SIGNED"}]}
+        client = self.client([before])
+        context = {}
+        result = client.submit(BASE, verify=False, context=context)
+        self.assertEqual(result["status"], "accepted")
+        self.assertFalse(result["verified"])
+        self.assertEqual(context["before"], before)
+        self.assertEqual(context["operationId"], result["operationId"])
+        self.assertIn("responseClock", context)
+        client.records.assert_called_once()
+        self.assertEqual([row["status"] for row in self.journal_rows()], ["accepted"])
+
     def test_query_failure_is_distinct_from_no_new(self):
         before = {"total": 0, "items": []}
         client = self.client([before] + [AttendanceError("offline timeout")] * 5)

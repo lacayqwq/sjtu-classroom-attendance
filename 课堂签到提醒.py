@@ -17,6 +17,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from zoneinfo import ZoneInfo
 
@@ -260,8 +261,25 @@ def monitor(args, tmp, binary):
     retries = 0
     verified_histories = _load_verified_histories() if args.auto_sign else set()
     pending_histories = _load_pending_histories() if args.auto_sign else set()
-    failed_attempts = {}
-    last_attempt_at = {}
+    result_lock = threading.Lock()
+    full_notified = set()
+
+    def handle_result(result):
+        history = result.get("signHistoryId")
+        with result_lock:
+            if history and result.get("verified"):
+                verified_histories.add(history)
+            elif history and (result.get("submissionAccepted") or result.get("status") in {"no_new", "query_failed"}):
+                pending_histories.add(history)
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+        if not args.quiet:
+            notify("课堂签到成功" if result.get("verified") else "课堂签到待确认", result.get("reason", "请核对官方考勤"))
+
+    worker = None
+    if args.auto_sign:
+        from attendance_worker import AttendanceWorker
+        worker = AttendanceWorker(signer(), on_result=handle_result, max_activities=4)
+        worker.start()
     while time.monotonic() < end:
         data = detail(args.video)
         lesson = data["lesson"]
@@ -318,32 +336,17 @@ def monitor(args, tmp, binary):
                                     notify("课堂签到提醒", "请用微信扫描课堂签到码。")
                                 return
                             history = _extract_history_id(payload)
-                            if history and (history in verified_histories or history in pending_histories):
-                                time.sleep(0.2)
+                            with result_lock:
+                                blocked = history and (history in verified_histories or history in pending_histories)
+                            if blocked:
+                                time.sleep(0.1)
                                 continue
-                            # 仅对明确未受理的提交有限重试；已受理但未核实时不重复提交。
-                            if history:
-                                if failed_attempts.get(history, 0) >= 5:
-                                    time.sleep(0.2)
-                                    continue
-                                if time.monotonic() - last_attempt_at.get(history, 0) < 1.0:
-                                    time.sleep(0.2)
-                                    continue
-                                last_attempt_at[history] = time.monotonic()
-                            result = auto_sign(payload, detected_at=detected_at, detected_monotonic=detected_clock)
-                            print(json.dumps(result, ensure_ascii=False), flush=True)
-                            if not args.quiet:
-                                notify("课堂签到成功" if result["verified"] else "课堂签到待确认", result["reason"])
-                            if result.get("verified"):
-                                if history:
-                                    verified_histories.add(history)
-                                    failed_attempts.pop(history, None)
-                                # 继续留在当前直播流中监听同节课可能的后续点名
-                            elif history and (result.get("submissionAccepted") or result.get("status") in {"no_new", "query_failed"}):
-                                pending_histories.add(history)
-                                failed_attempts.pop(history, None)
-                            elif history:
-                                failed_attempts[history] = failed_attempts.get(history, 0) + 1
+                            state = worker.submit(payload, detected_at=detected_at, detected_monotonic=detected_clock)
+                            if state == "queue_full" and history not in full_notified:
+                                full_notified.add(history)
+                                handle_result({"verified": False, "alreadyRecorded": False, "status": "queue_full",
+                                               "submissionAccepted": False, "signHistoryId": history,
+                                               "reason": "不同点名活动超过有界队列上限，请手动核对官方考勤"})
                 if proc.poll() is not None or time.monotonic()-last_frame > 30:
                     break
                 time.sleep(0.1)
@@ -360,6 +363,9 @@ def monitor(args, tmp, binary):
             if retries > 3:
                 raise RuntimeError("直播画面多次中断，本次监控未完成。")
             time.sleep(min(3, max(0, end-time.monotonic())))
+    if worker:
+        worker.wait_idle(timeout=15)
+        worker.stop()
     if not frames:
         raise RuntimeError("监控时间内没有读到可检查的画面。")
     print(f"共检查 {frames} 帧，未检出匹配的签到码。", flush=True)

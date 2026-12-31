@@ -12,6 +12,7 @@ import getpass
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import subprocess
 import sys
@@ -279,6 +280,32 @@ class AttendanceClient:
         temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2))
         temporary.replace(path)
 
+    @staticmethod
+    def _send_notification(command):
+        try:
+            subprocess.run(command, capture_output=True, text=True, timeout=40)
+        except (OSError, subprocess.SubprocessError):
+            pass  # Notification latency or failure must never block attendance.
+
+    def _notification_loop(self):
+        while True:
+            command = self._notification_queue.get()
+            try:
+                self._send_notification(command)
+            finally:
+                self._notification_queue.task_done()
+
+    def _queue_notification(self, command):
+        if not hasattr(self, "_notification_queue"):
+            self._notification_queue = queue.Queue(maxsize=32)
+        if not hasattr(self, "_notification_thread"):
+            self._notification_thread = threading.Thread(target=self._notification_loop, name="feishu-worker", daemon=True)
+            self._notification_thread.start()
+        try:
+            self._notification_queue.put_nowait(command)
+        except queue.Full:
+            pass
+
     def notify_feishu(self, kind, course, history, reason="", wait=True):
         if os.environ.get("ATTENDANCE_FEISHU") != "1":
             return 0
@@ -286,24 +313,22 @@ class AttendanceClient:
         display_course = os.environ.get("ATTENDANCE_COURSE_NAME") or course
         script = Path(__file__).with_name("feishu_notify.py")
         command = [sys.executable, str(script), kind, "--course", display_course, "--history", history, "--reason", reason]
-
-        def send():
-            try:
-                subprocess.run(command, capture_output=True, text=True, timeout=40)
-            except (OSError, subprocess.SubprocessError):
-                pass  # Notification latency or failure must never block attendance.
-
         if not wait:
-            threading.Thread(target=send, name=f"feishu-{kind}", daemon=True).start()
+            self._queue_notification(command)
             return 0
-        send()
+        self._send_notification(command)
         return round((time.monotonic() - started) * 1000, 1)
 
-    def submit(self, url, detected_at=None, detected_monotonic=None):
+    def submit(self, url, detected_at=None, detected_monotonic=None, verify=True, context=None):
         submit_clock = time.monotonic()
         token, history, course = validate_qr(url)
-        operation_id = f"att-{uuid.uuid4().hex[:12]}"
+        operation_id = (context or {}).get("operationId") or f"att-{uuid.uuid4().hex[:12]}"
+        if context is not None:
+            context.update({"operationId": operation_id, "submitClock": submit_clock,
+                            "courseCode": course, "signHistoryId": history})
         base = {"operationId": operation_id, "courseCode": course, "signHistoryId": history}
+        if context and context.get("attempt"):
+            base["attempt"] = context["attempt"]
         if detected_at:
             base["qrDetectedAt"] = detected_at
         if self.already_recorded(history):
@@ -324,6 +349,8 @@ class AttendanceClient:
 
         identity = self.identity()
         before = self.records(course)
+        if context is not None:
+            context.update({"before": before, "identity": identity})
         # A manual scan may already have created this exact roll-call record.
         preexisting = verification_result(before, before, history)
         if preexisting["alreadyRecorded"]:
@@ -343,6 +370,8 @@ class AttendanceClient:
             "Accept": "application/json, text/javascript, */*; q=0.01", "Referer": f"{ORIGIN}/lms/mobile/",
         }, timeout=25)
         response_clock = time.monotonic()
+        if context is not None:
+            context["responseClock"] = response_clock
         response_received = now_iso()
         try:
             submission = response.json()
@@ -382,6 +411,9 @@ class AttendanceClient:
             metrics["acceptedNotificationMs"] = self.notify_feishu("accepted", course, history, accepted_reason)
             first_display_at = now_iso()
             metrics["responseToDisplayMs"] = round((time.monotonic() - response_clock) * 1000, 1)
+            if not verify:
+                return {**common, "verified": False, "alreadyRecorded": False, "status": "accepted",
+                        "reason": accepted_reason, "firstDisplayAt": first_display_at, "metrics": metrics}
 
             query_errors = []
             readback_succeeded = False
