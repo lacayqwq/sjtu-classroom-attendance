@@ -138,6 +138,18 @@ def _load_verified_histories():
     except (OSError, ValueError):
         return set()
 
+
+def _load_pending_histories():
+    """Keep accepted but unverified roll calls idempotent across monitor restarts."""
+    path = Path(os.environ.get("ATTENDANCE_STATUS_FILE", str(Path(__file__).with_name("status.json"))))
+    try:
+        operations = json.loads(path.read_text(encoding="utf-8")).get("operations", [])
+    except (OSError, ValueError):
+        return set()
+    return {str(item["signHistoryId"]) for item in operations
+            if item.get("signHistoryId") and item.get("submissionAccepted")
+            and item.get("status") in {"accepted", "no_new", "query_failed"}}
+
 _SIGNER = None
 
 
@@ -247,7 +259,7 @@ def monitor(args, tmp, binary):
     frames = 0
     retries = 0
     verified_histories = _load_verified_histories() if args.auto_sign else set()
-    pending_histories = set()
+    pending_histories = _load_pending_histories() if args.auto_sign else set()
     failed_attempts = {}
     last_attempt_at = {}
     while time.monotonic() < end:
@@ -271,7 +283,7 @@ def monitor(args, tmp, binary):
         # 仅保留本机私有临时目录内的最新帧；FFmpeg 用原子替换更新。
         proc = subprocess.Popen([ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
                                  "-rw_timeout", "10000000", "-i", stream["url"], "-map", "0:v:0",
-                                 "-an", "-vf", f"fps={os.environ.get('ATTENDANCE_FRAME_FPS', '1')}", "-q:v", "2", "-f", "image2", "-update", "1",
+                                 "-an", "-vf", f"fps={os.environ.get('ATTENDANCE_FRAME_FPS', '8')}", "-q:v", "2", "-f", "image2", "-update", "1",
                                  "-atomic_writing", "1", "-y", str(frame)],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         stamp = None

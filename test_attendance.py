@@ -1,5 +1,8 @@
 import importlib.util
+import json
+import os
 from pathlib import Path
+import tempfile
 import unittest
 from unittest import mock
 from classroom_attendance import validate_qr, verification
@@ -54,6 +57,21 @@ class AttendanceTests(unittest.TestCase):
         self.assertEqual(client.submit.call_count, 2)
         self.assertEqual(client.submit.call_args_list[0].kwargs["detected_monotonic"], 1.0)
         self.assertEqual(client.submit.call_args_list[1].kwargs["detected_monotonic"], 2.0)
+
+    def test_pending_histories_survive_monitor_restart(self):
+        operations = [
+            {"signHistoryId": "pending", "submissionAccepted": True, "status": "no_new"},
+            {"signHistoryId": "accepted", "submissionAccepted": True, "status": "accepted"},
+            {"signHistoryId": "query", "submissionAccepted": True, "status": "query_failed"},
+            {"signHistoryId": "rejected", "submissionAccepted": False, "status": "rejected"},
+            {"signHistoryId": "confirmed", "submissionAccepted": True, "status": "confirmed_new"},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "status.json"
+            path.write_text(json.dumps({"operations": operations}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"ATTENDANCE_STATUS_FILE": str(path)}):
+                pending = qr_monitor._load_pending_histories()
+        self.assertEqual(pending, {"pending", "accepted", "query"})
 
 if __name__ == "__main__":
     unittest.main()
