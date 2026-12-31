@@ -207,12 +207,16 @@ def run_monitor(lesson, view, restart_seconds):
                         log("monitor_message", course=lesson["name"], videoId=key, message=line[:180])
                         continue
                     if "verified" in data:
+                        metrics = data.get("metrics") or {}
                         log("sign_result", course=lesson["name"], videoId=key, operationId=data.get("operationId"),
                             status=data.get("status", "unknown"), submissionAccepted=data.get("submissionAccepted"),
-                            verified=data["verified"], alreadyRecorded=data.get("alreadyRecorded", False), reason=data.get("reason", ""))
+                            verified=data["verified"], alreadyRecorded=data.get("alreadyRecorded", False), reason=data.get("reason", ""),
+                            qrToRequestMs=metrics.get("qrToRequestMs"), qrToResponseMs=metrics.get("qrToResponseMs"),
+                            signCallToRequestMs=metrics.get("signCallToRequestMs"), requestMs=metrics.get("requestMs"))
                         write_status(lastEvent={"type": "sign_result", "time": now_iso(), "course": lesson["name"], "videoId": key,
                                                 "operationId": data.get("operationId"), "status": data.get("status", "unknown"),
-                                                "verified": bool(data["verified"]), "alreadyRecorded": bool(data.get("alreadyRecorded", False))})
+                                                "verified": bool(data["verified"]), "alreadyRecorded": bool(data.get("alreadyRecorded", False)),
+                                                "metrics": metrics})
             finally:
                 proc.wait()
                 flush_heartbeat()

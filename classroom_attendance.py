@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -162,9 +163,7 @@ class AttendanceClient:
             uuid = uuid_match.group(1)
             lt_node, v_node = form.find("input", {"name": "lt"}), form.find("input", {"name": "v"})
             captcha_response = self.session.get(f"https://{SSO_HOST}/jaccount/captcha?uuid={uuid}", headers={"Referer": landing.url}, timeout=20)
-            import ddddocr
-            if not hasattr(self, "ocr"):
-                self.ocr = ddddocr.DdddOcr(show_ad=False)
+            self.warm_ocr()
             captcha = re.sub(r"[^a-z0-9]", "", self.ocr.classification(captcha_response.content).lower())
             if len(captcha) < 2:
                 self.last_error = "验证码识别结果为空"
@@ -203,6 +202,24 @@ class AttendanceClient:
             return False
         return False
 
+    def warm_ocr(self):
+        if not hasattr(self, "ocr"):
+            import ddddocr
+            self.ocr = ddddocr.DdddOcr(show_ad=False)
+        return self.ocr
+
+    def warm(self):
+        """Prepare OCR, login and identity before a QR code appears."""
+        started = time.monotonic()
+        self.warm_ocr()
+        reused_login = self.token_valid()
+        if not reused_login and not self.authenticate():
+            return {"ok": False, "error": getattr(self, "last_error", "登录预热失败"),
+                    "warmMs": round((time.monotonic() - started) * 1000, 1)}
+        identity = self.identity()
+        return {"ok": True, "reusedLogin": reused_login, "identityId": identity.get("id"),
+                "warmMs": round((time.monotonic() - started) * 1000, 1)}
+
     def get(self, path):
         token = self.token()
         if not token:
@@ -220,9 +237,13 @@ class AttendanceClient:
         return result
 
     def identity(self):
+        cached = getattr(self, "_identity_cache", None)
+        if cached is not None:
+            return cached
         body = self.get("/lms-canvas-sjtu/users/self").get("body")
         if not isinstance(body, dict) or not body.get("id"):
             raise AttendanceError("未能核对登录身份")
+        self._identity_cache = body
         return body
 
     def records(self, course):
@@ -258,19 +279,33 @@ class AttendanceClient:
         temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2))
         temporary.replace(path)
 
-    def notify_feishu(self, kind, course, history, reason=""):
+    def notify_feishu(self, kind, course, history, reason="", wait=True):
         if os.environ.get("ATTENDANCE_FEISHU") != "1":
             return 0
         started = time.monotonic()
         display_course = os.environ.get("ATTENDANCE_COURSE_NAME") or course
         script = Path(__file__).with_name("feishu_notify.py")
-        subprocess.run([sys.executable, str(script), kind, "--course", display_course, "--history", history, "--reason", reason], capture_output=True, text=True, timeout=40)
+        command = [sys.executable, str(script), kind, "--course", display_course, "--history", history, "--reason", reason]
+
+        def send():
+            try:
+                subprocess.run(command, capture_output=True, text=True, timeout=40)
+            except (OSError, subprocess.SubprocessError):
+                pass  # Notification latency or failure must never block attendance.
+
+        if not wait:
+            threading.Thread(target=send, name=f"feishu-{kind}", daemon=True).start()
+            return 0
+        send()
         return round((time.monotonic() - started) * 1000, 1)
 
-    def submit(self, url):
+    def submit(self, url, detected_at=None, detected_monotonic=None):
+        submit_clock = time.monotonic()
         token, history, course = validate_qr(url)
         operation_id = f"att-{uuid.uuid4().hex[:12]}"
         base = {"operationId": operation_id, "courseCode": course, "signHistoryId": history}
+        if detected_at:
+            base["qrDetectedAt"] = detected_at
         if self.already_recorded(history):
             result = {**base, "verified": True, "alreadyRecorded": True, "status": "already_recorded",
                       "submissionAccepted": False, "reason": "该次点名此前已回读确认，无需重复提交",
@@ -278,8 +313,8 @@ class AttendanceClient:
             record_operation(result)
             return result
 
-        self.notify_feishu("detected", course, history)
-        if not self.authenticate(url):
+        self.notify_feishu("detected", course, history, wait=False)
+        if not self.token_valid() and not self.authenticate(url):
             result = {**base, "verified": False, "alreadyRecorded": False, "status": "rejected", "submissionAccepted": False,
                       "reason": "jAccount 登录失败，未提交签到", "detail": getattr(self, "last_error", ""),
                       "verificationCompletedAt": now_iso()}
@@ -301,6 +336,8 @@ class AttendanceClient:
             return result
 
         path = f"/lms-lti-rollcall-sjtu/sign/scan/{quote(token, safe='')}/{quote(history, safe='')}"
+        request_clock = time.monotonic()
+        request_sent = now_iso()
         response = self.session.get(f"{ORIGIN}{path}", headers={
             "Authorization": self.token(), "X-Requested-With": "XMLHttpRequest",
             "Accept": "application/json, text/javascript, */*; q=0.01", "Referer": f"{ORIGIN}/lms/mobile/",
@@ -320,9 +357,16 @@ class AttendanceClient:
             **base, "identityId": identity.get("id"), "beforeTotal": before.get("total"),
             "submissionAccepted": accepted, "httpStatus": response.status_code,
             "businessCode": str(submission.get("resultCode", "")), "businessMessage": sub_msg,
-            "responseType": response_type, "responseReceivedAt": response_received,
+            "responseType": response_type, "requestSentAt": request_sent, "responseReceivedAt": response_received,
         }
-        metrics = {"responseToDisplayMs": 0, "verificationMs": 0, "finalDisplayMs": 0}
+        metrics = {
+            "responseToDisplayMs": 0, "verificationMs": 0, "finalDisplayMs": 0,
+            "signCallToRequestMs": round((request_clock - submit_clock) * 1000, 1),
+            "requestMs": round((response_clock - request_clock) * 1000, 1),
+        }
+        if detected_monotonic is not None:
+            metrics["qrToRequestMs"] = round(max(0, request_clock - detected_monotonic) * 1000, 1)
+            metrics["qrToResponseMs"] = round(max(0, response_clock - detected_monotonic) * 1000, 1)
         first_display_at = None
 
         if already_signed:

@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -134,6 +135,56 @@ class TemporaryStateTest(unittest.TestCase):
         current = read_status(self.status)
         self.assertTrue(current["service"]["pollOk"])
         self.assertEqual(current["operations"][0]["status"], "no_new")
+
+
+    def test_warm_login_skips_authentication_and_records_qr_latency(self):
+        before = {"total": 1, "items": [{"rollcallNum": 1, "state": "SIGNED"}]}
+        client = self.client([before, before, before, before, before, before])
+        client.token_valid = mock.Mock(return_value=True)
+        detected_clock = time.monotonic() - 0.01
+        with mock.patch("classroom_attendance.time.sleep", return_value=None):
+            result = client.submit(BASE, detected_at="2026-12-31T08:45:00+08:00", detected_monotonic=detected_clock)
+        client.authenticate.assert_not_called()
+        self.assertEqual(result["qrDetectedAt"], "2026-12-31T08:45:00+08:00")
+        metrics = result["metrics"]
+        self.assertGreaterEqual(metrics["qrToRequestMs"], 0)
+        self.assertGreaterEqual(metrics["qrToResponseMs"], metrics["qrToRequestMs"])
+        self.assertGreaterEqual(metrics["signCallToRequestMs"], 0)
+        self.assertGreaterEqual(metrics["requestMs"], 0)
+        self.assertIn("requestSentAt", result)
+        self.assertFalse(client.notify_feishu.call_args_list[0].kwargs["wait"])
+
+    def test_identity_is_cached_per_client(self):
+        client = AttendanceClient.create()
+        client.get = mock.Mock(return_value={"body": {"id": 10001, "name": "offline"}})
+        first = client.identity()
+        second = client.identity()
+        self.assertIs(first, second)
+        client.get.assert_called_once_with("/lms-canvas-sjtu/users/self")
+
+    def test_warm_reuses_login_and_prepares_ocr(self):
+        client = AttendanceClient.create()
+        client.warm_ocr = mock.Mock()
+        client.token_valid = mock.Mock(return_value=True)
+        client.authenticate = mock.Mock(return_value=True)
+        client.identity = mock.Mock(return_value={"id": 10001})
+        result = client.warm()
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["reusedLogin"])
+        client.warm_ocr.assert_called_once()
+        client.authenticate.assert_not_called()
+
+    def test_detected_notification_is_nonblocking(self):
+        client = AttendanceClient.create()
+        thread = mock.Mock()
+        with mock.patch.dict(os.environ, {"ATTENDANCE_FEISHU": "1"}), \
+                mock.patch("classroom_attendance.threading.Thread", return_value=thread) as thread_class, \
+                mock.patch("classroom_attendance.subprocess.run") as run:
+            elapsed = client.notify_feishu("detected", "95142", "history123", wait=False)
+        self.assertEqual(elapsed, 0)
+        thread_class.assert_called_once()
+        thread.start.assert_called_once()
+        run.assert_not_called()
 
 
 class HeartbeatTests(unittest.TestCase):

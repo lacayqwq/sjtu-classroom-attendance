@@ -1,6 +1,7 @@
 import importlib.util
 from pathlib import Path
 import unittest
+from unittest import mock
 from classroom_attendance import validate_qr, verification
 
 BASE = "https://mlearning.sjtu.edu.cn/lms/mobile2/forscan/?courseCode=95142&rollCallToken=token123&signHistoryId=history123&fromType=scanRollCall"
@@ -41,6 +42,18 @@ class AttendanceTests(unittest.TestCase):
     def test_http_200_alone_is_not_confirmation(self):
         before = after = {"total": 1, "items": [{"rollcallNum": 1, "state": "SIGNED", "updatedDate": "2026-01-01"}]}
         self.assertFalse(verification(before, after, "history123")[0])
+
+    def test_auto_sign_reuses_persistent_client(self):
+        client = mock.Mock()
+        client.submit.return_value = {"verified": True, "status": "confirmed_new"}
+        with mock.patch.object(qr_monitor, "_SIGNER", client):
+            first = qr_monitor.auto_sign(BASE, detected_at="detected", detected_monotonic=1.0)
+            second = qr_monitor.auto_sign(BASE, detected_at="detected", detected_monotonic=2.0)
+        self.assertTrue(first["verified"])
+        self.assertTrue(second["verified"])
+        self.assertEqual(client.submit.call_count, 2)
+        self.assertEqual(client.submit.call_args_list[0].kwargs["detected_monotonic"], 1.0)
+        self.assertEqual(client.submit.call_args_list[1].kwargs["detected_monotonic"], 2.0)
 
 if __name__ == "__main__":
     unittest.main()

@@ -138,13 +138,28 @@ def _load_verified_histories():
     except (OSError, ValueError):
         return set()
 
-def auto_sign(payload):
-    script = Path(__file__).with_name("classroom_attendance.py")
-    result = subprocess.run([sys.executable, str(script), "sign", "--yes"], input=json.dumps({"url": payload}), text=True, capture_output=True, timeout=180)
+_SIGNER = None
+
+
+def signer():
+    """Reuse the authenticated session and OCR model inside this monitor process."""
+    global _SIGNER
+    if _SIGNER is None:
+        from classroom_attendance import AttendanceClient
+        _SIGNER = AttendanceClient.create()
+    return _SIGNER
+
+
+def warm_signer():
+    return signer().warm()
+
+
+def auto_sign(payload, detected_at=None, detected_monotonic=None):
     try:
-        data = json.loads(result.stdout)
-    except ValueError:
-        return {"verified": False, "reason": "签到脚本未返回有效结果"}
+        data = signer().submit(payload, detected_at=detected_at, detected_monotonic=detected_monotonic)
+    except Exception as error:
+        # Do not stop frame monitoring or include a QR-bearing request URL in logs.
+        return {"verified": False, "status": "error", "reason": f"签到执行异常（{type(error).__name__}），请查看服务日志"}
     data.setdefault("verified", False)
     data.setdefault("reason", "未完成考勤回读确认")
     return data
@@ -177,7 +192,7 @@ def watch_image(path, seconds, binary, auto=False):
             checked += 1
             if found:
                 if auto:
-                    result = auto_sign(found)
+                    result = auto_sign(found, detected_at=detection_time(), detected_monotonic=time.monotonic())
                     print(json.dumps(result, ensure_ascii=False), flush=True)
                     if result["verified"]:
                         notify("课堂签到成功", result["reason"])
@@ -218,6 +233,15 @@ def detail(video):
     return result
 
 def monitor(args, tmp, binary):
+    if args.auto_sign:
+        try:
+            warmed = warm_signer()
+            if warmed.get("ok"):
+                print(f"签到通道预热完成，耗时 {warmed.get('warmMs', 0)} 毫秒。", flush=True)
+            else:
+                print(f"签到登录预热未完成：{warmed.get('error', '未知原因')}；识码后仍会重试。", flush=True)
+        except Exception as error:
+            print(f"签到通道预热未完成（{type(error).__name__}）；识码后仍会重试。", flush=True)
     ffmpeg = ffmpeg_path(args.ffmpeg)
     end = time.monotonic() + args.seconds
     frames = 0
@@ -247,7 +271,7 @@ def monitor(args, tmp, binary):
         # 仅保留本机私有临时目录内的最新帧；FFmpeg 用原子替换更新。
         proc = subprocess.Popen([ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
                                  "-rw_timeout", "10000000", "-i", stream["url"], "-map", "0:v:0",
-                                 "-an", "-vf", "fps=1/3", "-q:v", "2", "-f", "image2", "-update", "1",
+                                 "-an", "-vf", f"fps={os.environ.get('ATTENDANCE_FRAME_FPS', '1')}", "-q:v", "2", "-f", "image2", "-update", "1",
                                  "-atomic_writing", "1", "-y", str(frame)],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         stamp = None
@@ -274,25 +298,27 @@ def monitor(args, tmp, binary):
                             print(f"单帧识别异常已跳过：{err}", flush=True)
                             payload = ""
                         if payload:
+                            detected_clock = time.monotonic()
+                            detected_at = detection_time()
                             if not args.auto_sign:
-                                print(f"{detection_time()} 识别到课堂签到码，请用微信扫码。", flush=True)
+                                print(f"{detected_at} 识别到课堂签到码，请用微信扫码。", flush=True)
                                 if not args.quiet:
                                     notify("课堂签到提醒", "请用微信扫描课堂签到码。")
                                 return
                             history = _extract_history_id(payload)
                             if history and (history in verified_histories or history in pending_histories):
-                                time.sleep(0.4)
+                                time.sleep(0.2)
                                 continue
                             # 仅对明确未受理的提交有限重试；已受理但未核实时不重复提交。
                             if history:
                                 if failed_attempts.get(history, 0) >= 5:
-                                    time.sleep(0.4)
+                                    time.sleep(0.2)
                                     continue
-                                if time.monotonic() - last_attempt_at.get(history, 0) < 3.0:
-                                    time.sleep(0.4)
+                                if time.monotonic() - last_attempt_at.get(history, 0) < 1.0:
+                                    time.sleep(0.2)
                                     continue
                                 last_attempt_at[history] = time.monotonic()
-                            result = auto_sign(payload)
+                            result = auto_sign(payload, detected_at=detected_at, detected_monotonic=detected_clock)
                             print(json.dumps(result, ensure_ascii=False), flush=True)
                             if not args.quiet:
                                 notify("课堂签到成功" if result["verified"] else "课堂签到待确认", result["reason"])
@@ -308,7 +334,7 @@ def monitor(args, tmp, binary):
                                 failed_attempts[history] = failed_attempts.get(history, 0) + 1
                 if proc.poll() is not None or time.monotonic()-last_frame > 30:
                     break
-                time.sleep(0.4)
+                time.sleep(0.1)
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -346,7 +372,7 @@ def main():
         if args.image:
             found = matches(binary, args.image.read_bytes())
             if found and args.auto_sign:
-                result = auto_sign(found)
+                result = auto_sign(found, detected_at=detection_time(), detected_monotonic=time.monotonic())
                 print(json.dumps(result, ensure_ascii=False), flush=True)
                 if not args.quiet:
                     notify("课堂签到成功" if result["verified"] else "课堂签到待确认", result["reason"])
