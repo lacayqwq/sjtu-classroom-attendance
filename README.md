@@ -10,8 +10,10 @@
 - **持续巡检**：二维码刷新后继续检查；一次点名完成后不退出整节课监控。
 - **跨平台识码**：macOS 使用 Vision，Linux 使用 OpenCV `QRCodeDetector`。
 - **验证码识别**：jAccount 验证码在本机通过 ddddocr 识别，失败时有限重试。
-- **提交确认**：提交前读取考勤基线，提交后比较 `total`、`rollcallNum`、`state` 和 `updatedDate`。
-- **幂等去重**：已回读确认的 `signHistoryId` 持久化保存，避免重复提交。
+- **提交确认**：提交前读取考勤基线；同次点名已有官方记录时直接报告“已有记录”，不重复提交。
+- **受理先行**：接口受理后立即展示“考勤待核实”，再回读并更新最终状态；HTTP 200 本身不算签到成功。
+- **幂等去重**：已回读确认或已受理待核实的 `signHistoryId` 不会被自动重复提交。
+- **操作追踪**：每次操作使用独立流水号，关联受理、回读和通知；服务健康与考勤状态分开保存。
 - **隐私保护**：支持 macOS 钥匙串或 Linux mode-600 凭据文件；令牌、Cookie 和 JWT 不写入日志。
 - **服务运行**：提供 systemd user service 示例，支持开机启动和异常恢复。
 
@@ -22,10 +24,11 @@
   → 匹配课程与上课时间
   → 抽取直播画面并识别官方二维码
   → jAccount 登录与验证码识别
-  → 读取提交前考勤记录
+  → 读取提交前考勤记录（已有同次记录则停止重复提交）
   → 调用官方扫码签到接口
+  → 先记录并通知“接口已受理，考勤待核实”
   → 再次读取考勤记录
-  → 只有出现新增记录或对应状态变化才报告 verified=true
+  → 更新为确认新增／已有记录／未新增／查询失败
 ```
 
 ## 环境要求
@@ -140,7 +143,18 @@ printf '%s' '{"url":"https://mlearning.sjtu.edu.cn/lms/mobile2/forscan/?courseCo
 .venv/bin/python classroom_attendance.py records --course <courseCode>
 ```
 
-`verified=false` 可能表示提交未被接受，也可能只是考勤记录尚未更新；此时不会报告成功。
+最终 `status` 的含义：
+
+| 状态 | 含义 |
+|---|---|
+| `accepted` | 接口已受理，正在等待官方考勤回读；不是最终成功。 |
+| `confirmed_new` | 回读到新增记录或对应状态变化。 |
+| `already_recorded` | 提交前已有同次点名记录，或服务端明确提示已签到。 |
+| `no_new` | 查询成功但暂未发现新增；仍需在官方页面核实，不等于缺勤。 |
+| `query_failed` | 回读接口失败，与“查询成功但未新增”分开处理。 |
+| `rejected` | 登录或提交未被接受，未获得受理确认。 |
+
+`verified=true` 只用于已有记录或确认新增。已受理但结果为 `no_new`／`query_failed` 时，监控不会自动重复提交同一二维码。
 
 ## 截图或直播监控
 
@@ -191,15 +205,21 @@ systemctl --user status campus-attendance.service
 日志与状态：
 
 ```text
-attendance.log
-attendance-state.json
+attendance.log          # 监控生命周期、异常与合并后的等待心跳
+operations.jsonl        # 每次受理与最终结果的独立事件，使用 operationId 关联
+status.json             # service 服务健康 + 最近 50 次 operations，eventSeq 递增
+attendance-state.json   # 已回读确认的 signHistoryId
 ```
 
-`.gitignore` 已排除真实配置、凭据、日志、去重状态、虚拟环境和课程数据，不应提交到 Git。
+等待平台开播的心跳首次记录一次，之后每 60 秒最多写一次累计汇总，并保留首次、末次时间和次数。签到提交、异常与核验结果不合并。状态文件使用跨进程锁和原子替换；迟到的 `accepted` 事件不能覆盖最终确认结果。
+
+结果中的 `metrics` 使用毫秒：`responseToDisplayMs` 为收到响应至首次通知，`verificationMs` 为收到响应至完成回读，`logWriteMs` 为操作日志写入，`finalDisplayMs` 为生成最终结果至最终通知。时间戳包含北京时间偏移；耗时使用单调时钟测量。
+
+`.gitignore` 已排除真实配置、凭据、日志、操作流水、去重状态、虚拟环境和课程数据，不应提交到 Git。
 
 ## 飞书提醒
 
-服务支持四类私聊通知：开始监控、检测到二维码、签到并回读成功、提交或回读失败。每节课的启动提醒只发送一次，进程重启不重复发送。
+私聊通知覆盖：开始监控、检测到二维码、接口已受理、确认成功、未新增待核实、查询失败和提交未接受。每节课的启动提醒只发送一次，进程重启不重复发送。
 
 准备：
 
@@ -207,7 +227,7 @@ attendance-state.json
 2. 在 `~/.config/sjtu-campus/credentials/feishu-target` 写入接收人的 `open_id`。
 3. 在服务环境中设置 `ATTENDANCE_FEISHU=1`。
 
-每种通知按 `signHistoryId` 去重，状态保存在 `attendance-notify-state.json`。发送失败不会改变签到结果，也不会公开飞书令牌。
+每类通知按“通知类型 + `signHistoryId`”去重，状态保存在 `attendance-notify-state.json`。发送失败不会改变签到结果，也不会公开飞书令牌。
 
 可用独立测试消息验证通道：
 
@@ -221,7 +241,7 @@ attendance-state.json
 .venv/bin/python -m unittest discover -s . -v
 ```
 
-测试覆盖：二维码校验、记录总数增加、记录或状态变化，以及“HTTP 200 但没有记录变化不算成功”。
+测试使用脱敏离线样本，覆盖二维码校验、确认新增、手动签到已存在、未新增、查询失败、7 次操作重放、乱序事件、服务状态隔离和心跳合并；不会访问学校接口或伪造真实考勤。
 
 ## 许可证与来源
 

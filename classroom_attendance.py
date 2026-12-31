@@ -16,8 +16,11 @@ import re
 import subprocess
 import sys
 import time
+import uuid
 from dataclasses import dataclass
 from urllib.parse import parse_qs, quote, unquote, urlparse
+
+from attendance_state import now_iso, record_operation
 
 import requests
 from bs4 import BeautifulSoup
@@ -102,6 +105,15 @@ def verification(before, after, history):
     if history and any(history in json.dumps(item, ensure_ascii=False) for item in after["items"]):
         return True, "回读到本次 signHistoryId 对应记录"
     return False, "提交后暂未回读到新增考勤记录"
+
+
+def verification_result(before, after, history):
+    if history and any(history in json.dumps(item, ensure_ascii=False) for item in before["items"]):
+        return {"verified": True, "alreadyRecorded": True, "status": "already_recorded", "reason": "本次点名在提交前已有考勤记录"}
+    verified, reason = verification(before, after, history)
+    if verified:
+        return {"verified": True, "alreadyRecorded": False, "status": "confirmed_new", "reason": reason}
+    return {"verified": False, "alreadyRecorded": False, "status": "no_new", "reason": "未查到新增考勤记录，需保留为待核实"}
 
 
 @dataclass
@@ -248,58 +260,121 @@ class AttendanceClient:
 
     def notify_feishu(self, kind, course, history, reason=""):
         if os.environ.get("ATTENDANCE_FEISHU") != "1":
-            return
+            return 0
+        started = time.monotonic()
         display_course = os.environ.get("ATTENDANCE_COURSE_NAME") or course
         script = Path(__file__).with_name("feishu_notify.py")
         subprocess.run([sys.executable, str(script), kind, "--course", display_course, "--history", history, "--reason", reason], capture_output=True, text=True, timeout=40)
+        return round((time.monotonic() - started) * 1000, 1)
 
     def submit(self, url):
         token, history, course = validate_qr(url)
+        operation_id = f"att-{uuid.uuid4().hex[:12]}"
+        base = {"operationId": operation_id, "courseCode": course, "signHistoryId": history}
         if self.already_recorded(history):
-            return {"verified": True, "alreadyRecorded": True, "courseCode": course, "signHistoryId": history, "reason": "该次点名此前已回读确认，无需重复提交"}
+            result = {**base, "verified": True, "alreadyRecorded": True, "status": "already_recorded",
+                      "submissionAccepted": False, "reason": "该次点名此前已回读确认，无需重复提交",
+                      "verificationCompletedAt": now_iso(), "metrics": {"responseToDisplayMs": 0, "verificationMs": 0, "finalDisplayMs": 0}}
+            record_operation(result)
+            return result
+
         self.notify_feishu("detected", course, history)
         if not self.authenticate(url):
-            result = {"verified": False, "error": "jAccount 登录失败，未提交签到", "detail": getattr(self, "last_error", "")}
+            result = {**base, "verified": False, "alreadyRecorded": False, "status": "rejected", "submissionAccepted": False,
+                      "reason": "jAccount 登录失败，未提交签到", "detail": getattr(self, "last_error", ""),
+                      "verificationCompletedAt": now_iso()}
             self.notify_feishu("failure", course, history, result["detail"])
+            record_operation(result)
             return result
+
         identity = self.identity()
         before = self.records(course)
+        # A manual scan may already have created this exact roll-call record.
+        preexisting = verification_result(before, before, history)
+        if preexisting["alreadyRecorded"]:
+            self.save_verified(history)
+            result = {**base, **preexisting, "submissionAccepted": False, "identityId": identity.get("id"),
+                      "beforeTotal": before.get("total"), "verificationCompletedAt": now_iso(),
+                      "metrics": {"responseToDisplayMs": 0, "verificationMs": 0, "finalDisplayMs": 0}}
+            self.notify_feishu("success", course, history, result["reason"])
+            record_operation(result)
+            return result
+
         path = f"/lms-lti-rollcall-sjtu/sign/scan/{quote(token, safe='')}/{quote(history, safe='')}"
         response = self.session.get(f"{ORIGIN}{path}", headers={
             "Authorization": self.token(), "X-Requested-With": "XMLHttpRequest",
             "Accept": "application/json, text/javascript, */*; q=0.01", "Referer": f"{ORIGIN}/lms/mobile/",
         }, timeout=25)
+        response_clock = time.monotonic()
+        response_received = now_iso()
         try:
             submission = response.json()
+            response_type = "json"
         except ValueError:
-            submission = {"resultCode": str(response.status_code), "raw": response.text[:200]}
+            submission = {"resultCode": str(response.status_code)}
+            response_type = "invalid_json" if response.status_code == 200 else "http_error"
         accepted = response.status_code == 200 and str(submission.get("resultCode", "")) == "200"
         sub_msg = str(submission.get("resultMessage") or submission.get("message") or "")
         already_signed = any(k in sub_msg for k in ("已签到", "重复签到", "已经签到", "already"))
-        verified, reason = False, f"提交接口未接受本次签到{('：' + sub_msg) if sub_msg else ''}"
+        common = {
+            **base, "identityId": identity.get("id"), "beforeTotal": before.get("total"),
+            "submissionAccepted": accepted, "httpStatus": response.status_code,
+            "businessCode": str(submission.get("resultCode", "")), "businessMessage": sub_msg,
+            "responseType": response_type, "responseReceivedAt": response_received,
+        }
+        metrics = {"responseToDisplayMs": 0, "verificationMs": 0, "finalDisplayMs": 0}
+        first_display_at = None
+
         if already_signed:
             self.save_verified(history)
-            result = {"verified": True, "alreadyRecorded": True, "submissionAccepted": accepted, "courseCode": course,
-                      "signHistoryId": history, "identityId": identity.get("id"), "beforeTotal": before.get("total"),
-                      "submission": submission, "reason": f"服务端确认已签到（{sub_msg}）"}
-            self.notify_feishu("success", course, history, result["reason"])
-            return result
-        if accepted:
-            reason = "提交已接受，等待考勤回读"
+            outcome = {"verified": True, "alreadyRecorded": True, "status": "already_recorded",
+                       "reason": f"服务端确认已签到（{sub_msg}）"}
+        elif accepted:
+            accepted_reason = f"接口已受理，考勤待核实{('：' + sub_msg) if sub_msg else ''}"
+            accepted_event = {**common, "verified": False, "alreadyRecorded": False, "status": "accepted",
+                              "reason": accepted_reason, "statusVisibleAt": now_iso()}
+            metrics["acceptedLogWriteMs"] = record_operation(accepted_event)
+            metrics["responseToStatusMs"] = round((time.monotonic() - response_clock) * 1000, 1)
+            metrics["acceptedNotificationMs"] = self.notify_feishu("accepted", course, history, accepted_reason)
+            first_display_at = now_iso()
+            metrics["responseToDisplayMs"] = round((time.monotonic() - response_clock) * 1000, 1)
+
+            query_errors = []
+            readback_succeeded = False
+            outcome = {"verified": False, "alreadyRecorded": False, "status": "no_new",
+                       "reason": "未查到新增考勤记录，需保留为待核实"}
             for _ in range(5):
                 time.sleep(1.5)
                 try:
                     after = self.records(course)
-                except AttendanceError:
+                    readback_succeeded = True
+                except (AttendanceError, requests.RequestException) as error:
+                    query_errors.append(str(error))
                     continue
-                verified, reason = verification(before, after, history)
-                if verified:
+                outcome = verification_result(before, after, history)
+                if outcome["verified"]:
                     self.save_verified(history)
                     break
-        result = {"verified": verified, "submissionAccepted": accepted, "courseCode": course,
-                  "signHistoryId": history, "identityId": identity.get("id"), "beforeTotal": before.get("total"),
-                  "submission": submission, "reason": reason}
-        self.notify_feishu("success" if verified else "failure", course, history, reason)
+            if query_errors and not readback_succeeded:
+                outcome = {"verified": False, "alreadyRecorded": False, "status": "query_failed",
+                           "reason": "考勤查询失败：" + query_errors[-1]}
+            elif not outcome["verified"] and query_errors:
+                outcome["queryErrors"] = query_errors
+            metrics["verificationMs"] = round((time.monotonic() - response_clock) * 1000, 1)
+        else:
+            outcome = {"verified": False, "alreadyRecorded": False, "status": "rejected",
+                       "reason": f"提交接口未接受本次签到{('：' + sub_msg) if sub_msg else ''}"}
+
+        result = {**common, **outcome, "verificationCompletedAt": now_iso(), "metrics": metrics}
+        final_started = time.monotonic()
+        notification_kind = "success" if result["verified"] else {"no_new": "no_new", "query_failed": "query_failed"}.get(result["status"], "failure")
+        metrics["finalNotificationMs"] = self.notify_feishu(notification_kind, course, history, result["reason"])
+        first_display_at = first_display_at or now_iso()
+        if not accepted:
+            metrics["responseToDisplayMs"] = round((time.monotonic() - response_clock) * 1000, 1)
+        metrics["finalDisplayMs"] = round((time.monotonic() - final_started) * 1000, 1)
+        result["firstDisplayAt"] = first_display_at
+        metrics["logWriteMs"] = record_operation(result)
         return result
 
 

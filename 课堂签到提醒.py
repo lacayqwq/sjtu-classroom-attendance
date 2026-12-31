@@ -223,6 +223,7 @@ def monitor(args, tmp, binary):
     frames = 0
     retries = 0
     verified_histories = _load_verified_histories() if args.auto_sign else set()
+    pending_histories = set()
     failed_attempts = {}
     last_attempt_at = {}
     while time.monotonic() < end:
@@ -279,10 +280,10 @@ def monitor(args, tmp, binary):
                                     notify("课堂签到提醒", "请用微信扫描课堂签到码。")
                                 return
                             history = _extract_history_id(payload)
-                            if history and history in verified_histories:
+                            if history and (history in verified_histories or history in pending_histories):
                                 time.sleep(0.4)
                                 continue
-                            # 同一轮点名若因动态码刷新/验证码波动失败，原地冷却 3 秒抓最新帧重试（最多 5 次），不中断直播流
+                            # 仅对明确未受理的提交有限重试；已受理但未核实时不重复提交。
                             if history:
                                 if failed_attempts.get(history, 0) >= 5:
                                     time.sleep(0.4)
@@ -300,6 +301,9 @@ def monitor(args, tmp, binary):
                                     verified_histories.add(history)
                                     failed_attempts.pop(history, None)
                                 # 继续留在当前直播流中监听同节课可能的后续点名
+                            elif history and (result.get("submissionAccepted") or result.get("status") in {"no_new", "query_failed"}):
+                                pending_histories.add(history)
+                                failed_attempts.pop(history, None)
                             elif history:
                                 failed_attempts[history] = failed_attempts.get(history, 0) + 1
                 if proc.poll() is not None or time.monotonic()-last_frame > 30:

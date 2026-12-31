@@ -24,9 +24,10 @@ import threading
 import time
 from zoneinfo import ZoneInfo
 
+from attendance_state import update_service
+
 ROOT = Path(__file__).resolve().parent
 CONFIG = Path(os.environ.get("ATTENDANCE_CONFIG", ROOT / "config.json"))
-STATUS_FILE = Path(os.environ.get("ATTENDANCE_STATUS_FILE", ROOT / "status.json"))
 CLASSROOM = ROOT / "scripts/classroom.py"
 MONITOR = ROOT / "课堂签到提醒.py"
 LOG = ROOT / "attendance.log"
@@ -62,10 +63,46 @@ def write_status(**updates):
         STATUS["updatedAt"] = now_iso()
         with CHILD_LOCK:
             STATUS["activeMonitors"] = list(ACTIVE_META.values())
-        STATUS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = STATUS_FILE.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(STATUS, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        tmp.replace(STATUS_FILE)
+        update_service(**STATUS)
+
+
+class HeartbeatCoalescer:
+    """Keep the first/last waiting heartbeat and emit a cumulative summary every 60s."""
+
+    def __init__(self, message="等待平台开播。", interval=60, clock=time.monotonic):
+        self.message = message
+        self.interval = interval
+        self.clock = clock
+        self.count = 0
+        self.emitted_count = 0
+        self.first_at = None
+        self.last_at = None
+        self.last_emit = None
+
+    def event(self, final=False):
+        return {"message": self.message, "count": self.count, "firstAt": self.first_at,
+                "lastAt": self.last_at, "final": final}
+
+    def add(self):
+        now = self.clock()
+        self.last_at = now_iso()
+        if not self.count:
+            self.count = self.emitted_count = 1
+            self.first_at = self.last_at
+            self.last_emit = now
+            return self.event()
+        self.count += 1
+        if now - self.last_emit >= self.interval:
+            self.emitted_count = self.count
+            self.last_emit = now
+            return self.event()
+        return None
+
+    def finish(self):
+        event = self.event(final=True) if self.count > self.emitted_count else None
+        self.count = self.emitted_count = 0
+        self.first_at = self.last_at = self.last_emit = None
+        return event
 
 
 def trim_log_if_needed():
@@ -124,6 +161,13 @@ def active(lesson, now, enabled, early_seconds=600):
 def run_monitor(lesson, view, restart_seconds):
     key = str(lesson["videoId"])
     end = datetime.fromisoformat(lesson["end"]).replace(tzinfo=ZoneInfo("Asia/Shanghai"))
+    heartbeat = HeartbeatCoalescer()
+
+    def flush_heartbeat():
+        event = heartbeat.finish()
+        if event:
+            log("monitor_heartbeat", course=lesson["name"], videoId=key, **event)
+
     with CHILD_LOCK:
         ACTIVE_META[key] = {"course": lesson["name"], "videoId": key, "view": view, "startedAt": now_iso(), "endAt": end.isoformat(timespec="seconds")}
     write_status(lastEvent={"type": "monitor_started", "time": now_iso(), "course": lesson["name"], "videoId": key})
@@ -146,34 +190,39 @@ def run_monitor(lesson, view, restart_seconds):
             with CHILD_LOCK:
                 CHILDREN[key] = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=child_env)
             proc = CHILDREN[key]
-            last_msg = None
             try:
                 for line in proc.stdout:
                     line = line.strip()
                     if not line:
                         continue
+                    if line == heartbeat.message:
+                        event = heartbeat.add()
+                        if event:
+                            log("monitor_heartbeat", course=lesson["name"], videoId=key, **event)
+                        continue
+                    flush_heartbeat()
                     try:
                         data = json.loads(line)
                     except ValueError:
-                        if line == "等待平台开播。" and last_msg == line:
-                            continue
-                        last_msg = line
                         log("monitor_message", course=lesson["name"], videoId=key, message=line[:180])
                         continue
-                    last_msg = None
                     if "verified" in data:
-                        log("sign_result", course=lesson["name"], videoId=key, verified=data["verified"],
-                            alreadyRecorded=data.get("alreadyRecorded", False), reason=data.get("reason", ""))
+                        log("sign_result", course=lesson["name"], videoId=key, operationId=data.get("operationId"),
+                            status=data.get("status", "unknown"), submissionAccepted=data.get("submissionAccepted"),
+                            verified=data["verified"], alreadyRecorded=data.get("alreadyRecorded", False), reason=data.get("reason", ""))
                         write_status(lastEvent={"type": "sign_result", "time": now_iso(), "course": lesson["name"], "videoId": key,
+                                                "operationId": data.get("operationId"), "status": data.get("status", "unknown"),
                                                 "verified": bool(data["verified"]), "alreadyRecorded": bool(data.get("alreadyRecorded", False))})
             finally:
                 proc.wait()
+                flush_heartbeat()
             if not STOP.is_set() and datetime.now(end.tzinfo) < end:
                 time.sleep(restart_seconds)
     except Exception as error:
         log("monitor_error", course=lesson["name"], videoId=key, error=str(error)[:240])
         write_status(lastError=str(error)[:200])
     finally:
+        flush_heartbeat()
         with CHILD_LOCK:
             CHILDREN.pop(key, None)
             ACTIVE_META.pop(key, None)
